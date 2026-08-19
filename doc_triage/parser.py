@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,16 @@ SUPPORTED_TEXT_EXTENSIONS = {".csv", ".log", ".md", ".text", ".txt"}
 SUPPORTED_EXTENSIONS = (
     SUPPORTED_PDF_EXTENSIONS | SUPPORTED_IMAGE_EXTENSIONS | SUPPORTED_TEXT_EXTENSIONS
 )
+OCR_LANGUAGE_ALIASES = {
+    "en": "eng",
+    "eng": "eng",
+    "english": "eng",
+    "de": "deu",
+    "deu": "deu",
+    "ger": "deu",
+    "german": "deu",
+    "deutsch": "deu",
+}
 
 
 class ExtractionError(RuntimeError):
@@ -31,6 +42,32 @@ class ExtractedText:
     used_ocr: bool = False
 
 
+def normalize_ocr_language(language: str) -> str:
+    """Translate friendly English/German aliases into Tesseract language codes."""
+    tokens = [token.strip().lower() for token in re.split(r"[+,]", language) if token.strip()]
+    if not tokens:
+        raise ExtractionError("OCR language must not be blank")
+    normalized: list[str] = []
+    for token in tokens:
+        code = OCR_LANGUAGE_ALIASES.get(token, token)
+        if code not in normalized:
+            normalized.append(code)
+    return "+".join(normalized)
+
+
+def available_ocr_languages() -> set[str]:
+    """Return locally installed Tesseract language codes."""
+    _require_tesseract()
+    try:
+        import pytesseract
+
+        return set(pytesseract.get_languages(config=""))
+    except pytesseract.TesseractNotFoundError as exc:
+        raise OCRUnavailableError("Tesseract executable was not found") from exc
+    except pytesseract.TesseractError as exc:
+        raise OCRUnavailableError(f"Could not list Tesseract languages: {exc}") from exc
+
+
 def _require_tesseract() -> None:
     if shutil.which("tesseract") is None:
         raise OCRUnavailableError(
@@ -44,6 +81,14 @@ def _ocr_image(image: Image.Image, language: str) -> str:
     try:
         import pytesseract
 
+        language = normalize_ocr_language(language)
+        missing = set(language.split("+")) - available_ocr_languages()
+        if missing:
+            codes = ", ".join(sorted(missing))
+            raise OCRUnavailableError(
+                f"Missing Tesseract language data: {codes}. "
+                "Install it with `brew install tesseract-lang`."
+            )
         prepared = ImageOps.exif_transpose(image).convert("L")
         try:
             return pytesseract.image_to_string(prepared, lang=language).strip()
@@ -55,8 +100,8 @@ def _ocr_image(image: Image.Image, language: str) -> str:
         raise ExtractionError(f"Tesseract OCR failed: {exc}") from exc
 
 
-def _render_pdf_first_page(path: Path, dpi: int) -> Image.Image:
-    """Render with pdf2image/Poppler, falling back to bundled pypdfium2 wheels."""
+def _render_pdf_pages(path: Path, dpi: int, max_pages: int) -> list[Image.Image]:
+    """Render leading PDF pages with Poppler, then bundled PDFium as fallback."""
     try:
         from pdf2image import convert_from_path
         from pdf2image.exceptions import (
@@ -66,9 +111,16 @@ def _render_pdf_first_page(path: Path, dpi: int) -> Image.Image:
             PDFSyntaxError,
         )
 
-        pages = convert_from_path(path, dpi=dpi, first_page=1, last_page=1, fmt="png", timeout=60)
+        pages = convert_from_path(
+            path,
+            dpi=dpi,
+            first_page=1,
+            last_page=max_pages,
+            fmt="png",
+            timeout=120,
+        )
         if pages:
-            return pages[0]
+            return pages
     except (
         PDFInfoNotInstalledError,
         PDFPageCountError,
@@ -82,17 +134,24 @@ def _render_pdf_first_page(path: Path, dpi: int) -> Image.Image:
         import pypdfium2 as pdfium
 
         pdf = pdfium.PdfDocument(path)
-        if len(pdf) == 0:
+        page_count = min(len(pdf), max_pages)
+        if page_count == 0:
             raise ExtractionError("PDF contains no pages")
-        page = pdf[0]
-        bitmap = page.render(scale=dpi / 72)
-        image = bitmap.to_pil()
-        # Detach image storage before native PDFium objects are released.
-        detached = image.copy()
-        bitmap.close()
-        page.close()
-        pdf.close()
-        return detached
+        rendered: list[Image.Image] = []
+        try:
+            for index in range(page_count):
+                page = pdf[index]
+                bitmap = page.render(scale=dpi / 72)
+                try:
+                    image = bitmap.to_pil()
+                    # Detach storage before native PDFium objects are released.
+                    rendered.append(image.copy())
+                finally:
+                    bitmap.close()
+                    page.close()
+        finally:
+            pdf.close()
+        return rendered
     except ExtractionError:
         raise
     except Exception as exc:
@@ -123,11 +182,13 @@ def extract_pdf(
     if len(text) >= ocr_threshold:
         return ExtractedText(text=text)
 
-    image = _render_pdf_first_page(path, ocr_dpi)
+    images = _render_pdf_pages(path, ocr_dpi, max_pages)
     try:
-        ocr_text = _ocr_image(image, ocr_language)
+        ocr_pages = [_ocr_image(image, ocr_language) for image in images]
     finally:
-        image.close()
+        for image in images:
+            image.close()
+    ocr_text = "\n\n".join(page for page in ocr_pages if page).strip()
     if not ocr_text:
         raise ExtractionError("No text was found by PDF extraction or OCR")
     return ExtractedText(text=ocr_text, used_ocr=True)

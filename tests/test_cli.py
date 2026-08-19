@@ -25,6 +25,7 @@ def _install_fake_ollama(monkeypatch) -> None:
 
 
 def test_default_dry_run_does_not_touch_disk(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("KLARFOLD_DATA_DIR", str(tmp_path / "app-data"))
     _install_fake_ollama(monkeypatch)
     source = tmp_path / "messy name.txt"
     source.write_text("A sufficiently useful local document", encoding="utf-8")
@@ -39,6 +40,7 @@ def test_default_dry_run_does_not_touch_disk(tmp_path: Path, monkeypatch) -> Non
 
 
 def test_execute_then_cli_rollback(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("KLARFOLD_DATA_DIR", str(tmp_path / "app-data"))
     _install_fake_ollama(monkeypatch)
     source = tmp_path / "messy name.txt"
     source.write_text("A sufficiently useful local document", encoding="utf-8")
@@ -46,7 +48,13 @@ def test_execute_then_cli_rollback(tmp_path: Path, monkeypatch) -> None:
     execution = runner.invoke(app, ["triage", str(source), "--execute"])
 
     assert execution.exit_code == 0, execution.output
-    destination = tmp_path / "Organized" / "Personal" / "2025-03-04_ExampleCo_Account_Notice.txt"
+    destination = (
+        tmp_path
+        / "Organized"
+        / "Personal"
+        / "ExampleCo"
+        / "2025-03-04_ExampleCo_Account_Notice.txt"
+    )
     assert destination.exists()
     assert not source.exists()
     manifests = list(tmp_path.glob(".triage_manifest_*.json"))

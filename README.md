@@ -1,5 +1,9 @@
 # doc-triage
 
+Current version: **0.5.0**. See [CHANGELOG.md](CHANGELOG.md) for the complete iteration
+history. Run `doc-triage --version` to check the installed version; the GUI also displays
+it in the window title.
+
 `doc-triage` is a privacy-first document triage and renaming application for macOS with
 both a terminal CLI and a native desktop GUI. It extracts text from PDFs, images, and
 text files, asks an Ollama model running on your own Mac for a structured classification,
@@ -43,9 +47,9 @@ Check whether the GUI toolkit is present with `python3 -m tkinter`. If that comm
 install a Tk-enabled Python distribution or Homebrew's `python-tk` formula matching your
 Python version. The CLI continues to work without a display.
 
-To OCR languages other than English, install the appropriate Tesseract language data
-(for example, `brew install tesseract-lang`) and pass its language code with
-`--ocr-language`.
+English and German OCR are supported explicitly. `eng` and `en` select English; `de`,
+`deu`, `ger`, or `deutsch` select German; and `eng+de` selects bilingual OCR. German
+requires the Tesseract language data (for example, `brew install tesseract-lang`).
 
 ## Installation
 
@@ -103,14 +107,30 @@ destination folders. Apply the plan by explicitly selecting execution:
 doc-triage triage ~/Desktop/Inbox --execute
 ```
 
-By default, output goes to `SOURCE/Organized/<Category>/` for a source directory, or to
-an `Organized` folder beside a single source file. Choose another root or preserve the
-originals by copying:
+By default, output goes to `SOURCE/Organized/<Category>/<Company-or-Sender>/` for a
+source directory, or to an `Organized` folder beside a single source file. For example,
+a CRIF disclosure is filed as:
+
+```text
+Organized/
+└── Credit_Reports/
+    └── CRIF/
+        └── 2026-07-10_CRIF_Creditworthiness_Disclosure.pdf
+```
+
+The routing optimizer consolidates related organization names and corrects
+high-confidence category drift. For example, CRIF and SCHUFA documents route to
+`Credit_Reports/<Provider>`, while German defense ministry and personnel-office variants
+consolidate under `Employment/Bundeswehr`.
+
+Choose another root, preserve originals by copying, or disable company subfolders:
 
 ```bash
 doc-triage triage ~/Desktop/Inbox --output ~/Documents/Filing --copy --execute
+doc-triage triage ~/Desktop/Inbox --no-group-by-entity
 doc-triage triage statement.pdf --model qwen2.5:7b --execute
 doc-triage triage scans/ --ocr-language deu --execute
+doc-triage triage mixed-documents/ --ocr-language eng+de --execute
 ```
 
 An executed run writes `.triage_manifest_<timestamp>.json` in the source directory.
@@ -170,3 +190,11 @@ and macOS-unsafe characters, and resolves collisions with `_2`, `_3`, and so on.
 - Invalid model output: rejected by Pydantic and reported for that file.
 
 The tool never downloads models, language data, or other content at runtime.
+
+## Versioning policy
+
+Every completed change set receives a version number and a dated entry in
+`CHANGELOG.md`. Bug fixes increment the patch version, new backward-compatible features
+increment the minor version, and breaking changes increment the major version. The
+version is defined once in `doc_triage/__init__.py` and is reused by package metadata,
+the CLI, and the GUI.

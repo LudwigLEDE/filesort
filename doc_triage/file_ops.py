@@ -33,6 +33,64 @@ class FileOperationError(RuntimeError):
 _UNSAFE = re.compile(r"[^\w.() -]+", re.UNICODE)
 _SEPARATORS = re.compile(r"[\s_]+")
 _RESERVED_MAC_NAMES = {".DS_Store", ".", ".."}
+_LEGAL_ENTITY_SUFFIXES = {
+    "ag",
+    "bv",
+    "co",
+    "company",
+    "corp",
+    "corporation",
+    "gbr",
+    "gmbh",
+    "inc",
+    "incorporated",
+    "kg",
+    "limited",
+    "llc",
+    "ltd",
+    "mbh",
+    "nv",
+    "ohg",
+    "plc",
+    "sa",
+    "sarl",
+    "se",
+    "ug",
+}
+_CATEGORY_ALIASES = {
+    "bank": "Banking",
+    "banking": "Banking",
+    "bank statement": "Banking",
+    "bank statements": "Banking",
+    "bill": "Invoices",
+    "bills": "Invoices",
+    "contract": "Contracts",
+    "contracts": "Contracts",
+    "credit": "Credit_Reports",
+    "credit bureau": "Credit_Reports",
+    "credit bureaus": "Credit_Reports",
+    "credit report": "Credit_Reports",
+    "credit reports": "Credit_Reports",
+    "credit score": "Credit_Reports",
+    "education": "Education",
+    "employment": "Employment",
+    "finance": "Finance",
+    "financial": "Finance",
+    "government": "Government",
+    "healthcare": "Medical",
+    "housing": "Housing",
+    "insurance": "Insurance",
+    "insurances": "Insurance",
+    "invoice": "Invoices",
+    "invoices": "Invoices",
+    "legal": "Legal",
+    "medical": "Medical",
+    "other": "Other",
+    "personal": "Personal",
+    "tax": "Taxes",
+    "taxes": "Taxes",
+}
+_CREDIT_BUREAU_FAMILIES = {"CRIF", "Equifax", "Experian", "SCHUFA"}
 
 
 def sanitize_component(value: str, *, fallback: str, max_length: int = 100) -> str:
@@ -56,14 +114,98 @@ def sanitize_component(value: str, *, fallback: str, max_length: int = 100) -> s
     return normalized or fallback
 
 
+def canonical_category_component(value: str) -> str:
+    """Normalize common model category variants into a stable filing taxonomy."""
+    key = re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()
+    if key in _CATEGORY_ALIASES:
+        return _CATEGORY_ALIASES[key]
+    return sanitize_component(value, fallback="Other", max_length=80)
+
+
+def _routing_key(value: str) -> str:
+    ascii_value = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", " ", ascii_value.casefold()).strip()
+
+
+def canonical_entity_component(value: str) -> str:
+    """Build a stable company/sender folder, dropping trailing legal-form suffixes."""
+    key = _routing_key(value)
+    if "crif" in key.split():
+        return "CRIF"
+    if "schufa" in key.split():
+        return "SCHUFA"
+    if "experian" in key.split():
+        return "Experian"
+    if "equifax" in key.split():
+        return "Equifax"
+    if any(
+        phrase in key
+        for phrase in (
+            "bundeswehr",
+            "bundesminister der verteidigung",
+            "bundesministerium der verteidigung",
+            "bundesamt fur das personalmanagement",
+        )
+    ):
+        return "Bundeswehr"
+
+    normalized = sanitize_component(value, fallback="Unknown_Entity", max_length=80)
+    parts = normalized.split("_")
+    trimmed = list(parts)
+    while len(trimmed) > 1 and trimmed[-1].casefold().rstrip(".") in _LEGAL_ENTITY_SUFFIXES:
+        trimmed.pop()
+    return "_".join(trimmed) or normalized
+
+
+def optimized_category_component(classification: DocumentClassification) -> str:
+    """Correct obvious category drift using high-confidence sender-family rules."""
+    entity = canonical_entity_component(classification.sender_or_entity)
+    if entity in _CREDIT_BUREAU_FAMILIES:
+        return "Credit_Reports"
+    if entity == "Bundeswehr":
+        return "Employment"
+
+    key = _routing_key(classification.sender_or_entity)
+    if any(phrase in key for phrase in ("finanzamt", "tax authority", "steuerverwaltung")):
+        return "Taxes"
+    if any(
+        phrase in key
+        for phrase in (
+            "bank",
+            "sparkasse",
+            "kreditinstitut",
+            "credit union",
+        )
+    ):
+        return "Banking"
+    if any(
+        phrase in key
+        for phrase in (
+            "krankenkasse",
+            "versicherung",
+            "insurance",
+        )
+    ):
+        return "Insurance"
+    if any(
+        phrase in key
+        for phrase in (
+            "arztpraxis",
+            "clinic",
+            "hospital",
+            "klinik",
+        )
+    ):
+        return "Medical"
+    return canonical_category_component(classification.category)
+
+
 def build_safe_filename(classification: DocumentClassification, original_suffix: str) -> str:
     suffix = original_suffix.lower()
     if not suffix.startswith(".") or not re.fullmatch(r"\.[a-z0-9]{1,10}", suffix):
         raise FileOperationError(f"Unsafe or missing source extension: {original_suffix!r}")
     date = classification.document_date
-    entity = sanitize_component(
-        classification.sender_or_entity, fallback="Unknown_Entity", max_length=80
-    )
+    entity = canonical_entity_component(classification.sender_or_entity)
     title = sanitize_component(classification.summary_title, fallback="Document", max_length=120)
     stem = sanitize_component(
         f"{date}_{entity}_{title}", fallback="UNKNOWN_Document", max_length=230
@@ -76,11 +218,18 @@ def build_safe_filename(classification: DocumentClassification, original_suffix:
 
 
 def build_destination(
-    source: Path, output_root: Path, classification: DocumentClassification
+    source: Path,
+    output_root: Path,
+    classification: DocumentClassification,
+    *,
+    group_by_entity: bool = True,
 ) -> Path:
-    category = sanitize_component(classification.category, fallback="Uncategorized", max_length=80)
+    category = optimized_category_component(classification)
     filename = build_safe_filename(classification, source.suffix)
-    return output_root / category / filename
+    if not group_by_entity:
+        return output_root / category / filename
+    entity = canonical_entity_component(classification.sender_or_entity)
+    return output_root / category / entity / filename
 
 
 def unique_destination(candidate: Path, reserved: set[Path] | None = None) -> Path:

@@ -6,6 +6,8 @@ import pytest
 from doc_triage.file_ops import (
     FileOperationError,
     build_destination,
+    canonical_category_component,
+    canonical_entity_component,
     create_operations,
     execute_operations,
     rollback_manifest,
@@ -29,8 +31,85 @@ def test_safe_destination_cannot_create_nested_llm_paths(tmp_path: Path) -> None
     source = tmp_path / "scan.PDF"
     destination = build_destination(source, tmp_path / "out", classification())
     assert destination == (
-        tmp_path / "out" / "Bills_Utilities" / "2025-01-09_Acme_Power_January_electricity.pdf"
+        tmp_path
+        / "out"
+        / "Bills_Utilities"
+        / "Acme_Power"
+        / "2025-01-09_Acme_Power_January_electricity.pdf"
     )
+
+
+def test_crif_documents_use_credit_report_company_subfolder(tmp_path: Path) -> None:
+    crif = DocumentClassification(
+        category="Credit report",
+        document_date="2026-07-10",
+        sender_or_entity="CRIF GmbH",
+        summary_title="Creditworthiness Disclosure",
+        suggested_filename="2026-07-10_CRIF_GmbH_Creditworthiness_Disclosure.pdf",
+    )
+
+    destination = build_destination(tmp_path / "scan.pdf", tmp_path / "sorted", crif)
+
+    assert destination == (
+        tmp_path
+        / "sorted"
+        / "Credit_Reports"
+        / "CRIF"
+        / "2026-07-10_CRIF_Creditworthiness_Disclosure.pdf"
+    )
+
+
+def test_category_and_legal_company_suffixes_are_canonicalized() -> None:
+    assert canonical_category_component("credit bureau") == "Credit_Reports"
+    assert canonical_entity_component("Example GmbH & Co KG") == "Example"
+
+
+@pytest.mark.parametrize(
+    "sender",
+    [
+        "Bundesminister der Verteidigung",
+        "Bundesamt für das Personalmanagement der Bundeswehr",
+        "Bundesministerium der Verteidigung",
+    ],
+)
+def test_bundeswehr_sender_variants_share_one_folder(tmp_path: Path, sender: str) -> None:
+    document = DocumentClassification(
+        category="Contracts",
+        document_date="2026-08-14",
+        sender_or_entity=sender,
+        summary_title="Dienstzeit Anerkennung",
+        suggested_filename="2026-08-14_Bundeswehr_Dienstzeit_Anerkennung.pdf",
+    )
+
+    destination = build_destination(tmp_path / "scan.pdf", tmp_path / "sorted", document)
+
+    assert destination.parent == tmp_path / "sorted" / "Employment" / "Bundeswehr"
+    assert destination.name.startswith("2026-08-14_Bundeswehr_")
+
+
+@pytest.mark.parametrize(
+    ("category", "sender", "expected"),
+    [
+        ("Personal", "Finanzamt Berlin", "Taxes"),
+        ("Other", "Deutsche Bank AG", "Banking"),
+        ("Medical", "Techniker Krankenkasse", "Insurance"),
+        ("Other", "Universitätsklinikum Berlin", "Medical"),
+    ],
+)
+def test_high_confidence_sender_rules_correct_category_drift(
+    tmp_path: Path, category: str, sender: str, expected: str
+) -> None:
+    document = DocumentClassification(
+        category=category,
+        document_date="2026-01-02",
+        sender_or_entity=sender,
+        summary_title="Document",
+        suggested_filename="2026-01-02_Entity_Document.pdf",
+    )
+
+    destination = build_destination(tmp_path / "scan.pdf", tmp_path / "sorted", document)
+
+    assert destination.relative_to(tmp_path / "sorted").parts[0] == expected
 
 
 def test_sanitize_empty_component() -> None:

@@ -13,6 +13,8 @@ from rich.table import Table
 from rich.text import Text
 
 from doc_triage import __version__
+from doc_triage.audit import write_audit_reports
+from doc_triage.cache import CacheError, TriageCache
 from doc_triage.file_ops import (
     FileOperationError,
     create_operations,
@@ -21,7 +23,11 @@ from doc_triage.file_ops import (
     rollback_manifest,
 )
 from doc_triage.llm import OllamaClient, OllamaError
+from doc_triage.parser import available_ocr_languages, normalize_ocr_language
+from doc_triage.paths import default_cache_path, default_rules_path
+from doc_triage.rules import RulesError, write_example_rules
 from doc_triage.service import (
+    PlannedDocument,
     PlanningCancelled,
     PlanningOptions,
     TriageServiceError,
@@ -73,14 +79,31 @@ def _validate_local_url(url: str) -> None:
         )
 
 
-def _show_plan(plans: list[tuple[Path, Path]], *, copy: bool) -> None:
+def _show_plan(documents: list[PlannedDocument], *, copy: bool) -> None:
     table = Table(title="Document triage plan", show_lines=True, expand=True)
     table.add_column("Operation", style="cyan", no_wrap=True)
     table.add_column("Original path", style="yellow", overflow="fold")
+    table.add_column("Confidence", no_wrap=True)
     table.add_column("Proposed path", style="green", overflow="fold")
     label = "COPY" if copy else "MOVE"
-    for old, new in plans:
-        table.add_row(label, Text(str(old)), Text(str(new)))
+    for item in documents:
+        operation = "DUPLICATE" if item.duplicate_of else label
+        confidence_style = {
+            "High": "green",
+            "Medium": "yellow",
+            "Low": "red",
+        }.get(item.confidence_label, "white")
+        destination = (
+            f"Exact duplicate of {item.duplicate_of}"
+            if item.duplicate_of
+            else str(item.destination)
+        )
+        table.add_row(
+            operation,
+            Text(str(item.source)),
+            Text(f"{item.confidence:.0%} {item.confidence_label}", style=confidence_style),
+            Text(destination),
+        )
     console.print(table)
 
 
@@ -120,6 +143,11 @@ def triage(
         "--copy",
         help="Copy files instead of moving them when --execute is used.",
     ),
+    group_by_entity: bool = typer.Option(
+        True,
+        "--group-by-entity/--no-group-by-entity",
+        help="Create a company/sender subfolder inside each category.",
+    ),
     recursive: bool = typer.Option(
         True,
         "--recursive/--no-recursive",
@@ -131,7 +159,9 @@ def triage(
         "http://localhost:11434", help="Loopback-only Ollama API endpoint."
     ),
     ocr_language: str = typer.Option(
-        "eng", "--ocr-language", help="Installed Tesseract language code."
+        "eng",
+        "--ocr-language",
+        help="OCR language: eng, de/deu, or combined eng+de.",
     ),
     max_file_mb: int = typer.Option(
         100, min=1, max=10_000, help="Skip files larger than this many MiB."
@@ -139,6 +169,16 @@ def triage(
     manifest_dir: Path | None = typer.Option(
         None,
         help="Directory for the execution manifest. Defaults to the source directory.",
+    ),
+    cache: bool = typer.Option(
+        True,
+        "--cache/--no-cache",
+        help="Reuse private local classifications and remembered corrections.",
+    ),
+    rules: Path | None = typer.Option(
+        None,
+        "--rules",
+        help="JSON file containing validated custom routing rules.",
     ),
 ) -> None:
     """Classify documents, preview safe names, and optionally organize them."""
@@ -150,6 +190,11 @@ def triage(
         output_root = output.expanduser().resolve(strict=False)
     if output_root.exists() and not output_root.is_dir():
         raise typer.BadParameter(f"output is not a directory: {output_root}")
+    rules_path = rules.expanduser().resolve(strict=False) if rules else default_rules_path()
+    if rules is not None and not rules_path.is_file():
+        raise typer.BadParameter(f"rules file does not exist: {rules_path}")
+    if rules is None and not rules_path.exists():
+        rules_path = None
 
     try:
         documents, scan_warnings = discover_documents(
@@ -192,6 +237,9 @@ def triage(
                     include_hidden=include_hidden,
                     ocr_language=ocr_language,
                     max_file_mb=max_file_mb,
+                    group_by_entity=group_by_entity,
+                    cache_path=default_cache_path() if cache else None,
+                    rules_path=rules_path,
                 ),
                 discovered_documents=documents,
                 on_progress=lambda index, total, path: progress.update(
@@ -200,11 +248,14 @@ def triage(
             )
         except PlanningCancelled as exc:  # pragma: no cover - CLI has no cancel control
             raise typer.Exit(code=130) from exc
+        except (OllamaError, TriageServiceError) as exc:
+            error_console.print(f"[bold red]Planning error:[/bold red] {exc}")
+            raise typer.Exit(code=2) from exc
 
     plans = result.paths
     errors = [(failure.path, failure.message) for failure in result.failures]
 
-    _show_plan(plans, copy=copy)
+    _show_plan(result.documents, copy=copy)
     _show_errors(errors)
     if not plans:
         error_console.print("[bold red]No files could be planned.[/bold red]")
@@ -226,6 +277,12 @@ def triage(
             with console.status("Hashing files and executing transaction…"):
                 operations = create_operations(plans, copy=copy)
                 execute_operations(operations, manifest_path)
+                audit_json, audit_html = write_audit_reports(
+                    result,
+                    directory=base,
+                    mode="copy" if copy else "move",
+                    manifest=manifest_path,
+                )
         except (OSError, FileOperationError) as exc:
             error_console.print(f"[bold red]Transaction failed:[/bold red] {exc}")
             if manifest_path.exists():
@@ -233,6 +290,8 @@ def triage(
             raise typer.Exit(code=2) from exc
         console.print(f"[bold green]Completed {len(plans)} operation(s).[/bold green]")
         console.print("Rollback manifest:", Text(str(manifest_path)))
+        console.print("Audit report:", Text(str(audit_html)))
+        console.print("Audit data:", Text(str(audit_json)))
 
     if errors:
         raise typer.Exit(code=1)
@@ -269,6 +328,9 @@ def rollback(
 def doctor(
     model: str = typer.Option("llama3.2", help="Ollama model to check."),
     ollama_url: str = typer.Option("http://localhost:11434", help="Loopback Ollama endpoint."),
+    ocr_language: str = typer.Option(
+        "eng", "--ocr-language", help="OCR language to check: eng, de, or eng+de."
+    ),
 ) -> None:
     """Check local OCR, PDF rendering, and Ollama prerequisites."""
     _validate_local_url(ollama_url)
@@ -278,10 +340,23 @@ def doctor(
     table.add_column("Details", overflow="fold")
 
     tesseract = shutil.which("tesseract")
+    requested_languages = set(normalize_ocr_language(ocr_language).split("+"))
+    installed_languages = available_ocr_languages() if tesseract else set()
+    missing_languages = requested_languages - installed_languages
+    if not tesseract:
+        tesseract_details = "Install with: brew install tesseract"
+    elif missing_languages:
+        missing = ", ".join(sorted(missing_languages))
+        tesseract_details = (
+            f"Missing language data: {missing}; install with: brew install tesseract-lang"
+        )
+    else:
+        installed = ", ".join(sorted(installed_languages))
+        tesseract_details = f"{tesseract}; installed languages: {installed}"
     table.add_row(
         "Tesseract OCR",
-        "OK" if tesseract else "MISSING",
-        tesseract or "Install with: brew install tesseract",
+        "OK" if tesseract and not missing_languages else "MISSING",
+        tesseract_details,
     )
     pdftoppm = shutil.which("pdftoppm")
     table.add_row(
@@ -297,5 +372,45 @@ def doctor(
         table.add_row("Ollama", "ERROR", str(exc))
         ollama_ok = False
     console.print(table)
-    if not tesseract or not ollama_ok:
+    if not tesseract or missing_languages or not ollama_ok:
         raise typer.Exit(code=1)
+
+
+@app.command("init-rules")
+def init_rules(
+    path: Path | None = typer.Option(
+        None,
+        "--path",
+        help="Destination for an editable example rules file.",
+    ),
+    force: bool = typer.Option(False, "--force", help="Replace an existing rules file."),
+) -> None:
+    """Create a validated custom-rules template."""
+    target = (path or default_rules_path()).expanduser().resolve(strict=False)
+    if target.exists() and not force:
+        error_console.print(f"[yellow]Rules file already exists:[/yellow] {target}")
+        raise typer.Exit(code=1)
+    try:
+        write_example_rules(target)
+    except (OSError, RulesError) as exc:
+        error_console.print(f"[bold red]Could not create rules:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+    console.print("Created rules template:", Text(str(target)))
+
+
+@app.command("cache-info")
+def cache_info() -> None:
+    """Show private local cache and correction-memory statistics."""
+    path = default_cache_path()
+    try:
+        with TriageCache(path) as cache:
+            stats = cache.stats()
+    except CacheError as exc:
+        error_console.print(f"[bold red]Cache error:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+    table = Table(title="KlarFold local memory")
+    table.add_column("Database")
+    table.add_column("Classifications", justify="right")
+    table.add_column("Corrections", justify="right")
+    table.add_row(str(path), str(stats["classifications"]), str(stats["corrections"]))
+    console.print(table)
