@@ -9,6 +9,30 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
+def normalize_document_date(value: str) -> str:
+    """Return a zero-padded ISO date, accepting common day-first formats.
+
+    The canonical form is ``YYYY-MM-DD``. Local models frequently emit day-first
+    locale formats (notably German ``DD.MM.YYYY``); these are parsed and converted
+    rather than rejected. ``UNKNOWN`` passes through unchanged.
+    """
+    if value == "UNKNOWN":
+        return value
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%d")
+        if parsed.strftime("%Y-%m-%d") != value:
+            raise ValueError("must use zero-padded YYYY-MM-DD format")
+        return value
+    except ValueError:
+        pass
+    for fmt in ("%d.%m.%Y", "%d/%m/%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(value, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    raise ValueError("must be a real date in YYYY-MM-DD format or UNKNOWN")
+
+
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -45,15 +69,7 @@ class DocumentClassification(StrictModel):
     @field_validator("document_date")
     @classmethod
     def validate_document_date(cls, value: str) -> str:
-        if value == "UNKNOWN":
-            return value
-        try:
-            parsed = datetime.strptime(value, "%Y-%m-%d")
-        except ValueError as exc:
-            raise ValueError("must be a real date in YYYY-MM-DD format or UNKNOWN") from exc
-        if parsed.strftime("%Y-%m-%d") != value:
-            raise ValueError("must use zero-padded YYYY-MM-DD format")
-        return value
+        return normalize_document_date(value)
 
     @model_validator(mode="after")
     def validate_suggested_filename(self) -> DocumentClassification:

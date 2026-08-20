@@ -847,8 +847,10 @@ class DocTriageGUI:
                     self.status_var.set(f"Analyzing {index}/{total}: {name}")
                 elif event == "preview_done":
                     result, signature = payload  # type: ignore[misc]
-                    self._finish_worker()
+                    # Record the plan and signature first; _finish_worker enables the
+                    # Execute button and reads both, so it must run afterwards.
                     self._show_preview(result, signature)
+                    self._finish_worker()
                 elif event == "execute_done":
                     count, manifest, audit_json, audit_html = payload  # type: ignore[misc]
                     for item in self.tree.get_children():

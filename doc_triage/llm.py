@@ -10,7 +10,7 @@ import httpx
 from pydantic import ValidationError
 
 from doc_triage.file_ops import build_safe_filename
-from doc_triage.models import DocumentClassification
+from doc_triage.models import DocumentClassification, normalize_document_date
 
 
 class OllamaError(RuntimeError):
@@ -159,7 +159,11 @@ class OllamaClient:
                 # classification. Validate every substantive field with a safe placeholder,
                 # then rebuild and revalidate the redundant filename deterministically.
                 extension = original_path.suffix.lower()
-                date = data.get("document_date", "UNKNOWN")
+                raw_date = data.get("document_date", "UNKNOWN")
+                try:
+                    date = normalize_document_date(raw_date)
+                except ValueError:
+                    date = "UNKNOWN"
                 bootstrap = dict(data)
                 bootstrap["suggested_filename"] = f"{date}_Entity_Document{extension}"
                 try:
